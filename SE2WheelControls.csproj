@@ -1,0 +1,65 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <NoWarn>$(NoWarn);CS1685</NoWarn>
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildProjectDirectory)=/_/$(MSBuildProjectName)</PathMap>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <!-- SE2Core.targets runs a Windows PowerShell boundary check; disable only on non-Windows so Linux builds cleanly without editing vendored SE2Core. -->
+    <SE2Boundary Condition="'$(OS)' != 'Windows_NT'">Off</SE2Boundary>
+  </PropertyGroup>
+
+  <Import Project="Game2Dir.local.props" Condition="'$(Game2Dir)' == '' and Exists('Game2Dir.local.props')" />
+
+  <PropertyGroup>
+    <Game2Dir Condition="'$(Game2Dir)' != '' and !Exists('$(Game2Dir)/SpaceEngineers2.exe') and Exists('$(Game2Dir)/Game2/SpaceEngineers2.exe')">$(Game2Dir)/Game2</Game2Dir>
+  </PropertyGroup>
+
+  <Target Name="ResolveGame2Dir" BeforeTargets="ResolveAssemblyReferences"
+          Condition="'$(OS)' == 'Windows_NT' and !Exists('$(Game2Dir)\Game2.Simulation.dll')">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)tools\find-game.ps1&quot; -First"
+          ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_FindGameOutput" />
+    </Exec>
+    <PropertyGroup>
+      <_FoundGame2Dir Condition="$(_FindGameOutput.Contains('|'))">$(_FindGameOutput.Split('|')[1])</_FoundGame2Dir>
+    </PropertyGroup>
+    <Error Condition="'$(_FoundGame2Dir)' == '' or !Exists('$(_FoundGame2Dir)\Game2.Simulation.dll')"
+           Text="Space Engineers 2 (Steam) not found: $(_FindGameOutput)" />
+    <PropertyGroup>
+      <Game2Dir>$(_FoundGame2Dir)</Game2Dir>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(MSBuildThisFileDirectory)Game2Dir.local.props" Overwrite="true"
+                      Lines="&lt;Project&gt;&lt;PropertyGroup&gt;&lt;Game2Dir&gt;$(Game2Dir)&lt;/Game2Dir&gt;&lt;/PropertyGroup&gt;&lt;/Project&gt;" />
+    <Message Importance="high" Text="Space Engineers 2 found at $(Game2Dir) (saved to Game2Dir.local.props)" />
+    <ItemGroup>
+      <Reference Remove="@(GameRef)" />
+      <Reference Include="@(GameRef)">
+        <HintPath>$(Game2Dir)\%(Identity).dll</HintPath>
+        <Private>false</Private>
+      </Reference>
+    </ItemGroup>
+  </Target>
+
+  <Import Project="SE2Core\SE2Core.targets" Condition="Exists('SE2Core\SE2Core.targets')" />
+
+  <ItemGroup>
+    <PackageReference Include="Lib.Harmony" Version="2.4.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <GameRef Include="VRage.Library;VRage.DCS;VRage.Core;VRage.Core.Game;VRage.Game;VRage.Game.Client;VRage.Physics;VRage.Render;VRage.Multiplayer;VRage.Input;VRage.Voxels;VRage.UI;VRage.UI.Shared;Game2.Simulation;Game2.Game;Game2.Client;Avalonia.Base;Avalonia.Controls" />
+    <Reference Include="@(GameRef)">
+      <HintPath>$(Game2Dir)/%(Identity).dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>
