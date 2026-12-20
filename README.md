@@ -13,6 +13,7 @@ When you select one or more Wheel Suspension blocks (single wheel, multi-select,
 - **Strength (`0% – 100%`)** — Suspension spring strength, kept in sync with Space Engineers 2's `SuspensionStiffness`.
 - **Max Steer Angle (`0° – 60°`)** — Per-wheel maximum steering angle, overriding the stock 20° definition limit and adjusting steering speed accordingly.
 - **Propulsion Override (`-100% – +100%`)** — Continuously drives the wheel forward (`+`) or backward (`-`) at proportional speed even without holding `W`/`S` or sitting in a cockpit (automatically paused while the parking brake `P` is engaged). Includes a quick `0` reset button.
+- **Automatic Per-World & Per-Grid Persistence** — All 7 wheel settings are automatically saved per world and per grid to `%APPDATA%\SpaceEngineers2\WheelControls\Worlds\` (or `~/.config/SpaceEngineers2/WheelControls/Worlds/` on native Linux) and restored automatically on world reload, streaming, or Save As — without modifying your vanilla SE2 save files.
 
 ## Build Vision Compatibility
 
@@ -26,12 +27,12 @@ When you select one or more Wheel Suspension blocks (single wheel, multi-select,
 ## Installation & Usage
 
 ### Option 1: SE2PluginLoader (Linux & Windows)
-1. Download `SE2WheelControls_v0.1.0.zip` from [Releases](../../releases) and extract it to a folder.
+1. Download the release zip from [Releases](../../releases) and extract it to a folder.
 2. Add `SE2WheelControls.dll` as a manual plugin in **SE2PluginLoader** (keep `0Harmony.dll` next to it).
 3. Launch Space Engineers 2.
 
 ### Option 2: Standalone (Windows)
-1. Download `SE2WheelControls_v0.1.0.zip` from [Releases](../../releases) and extract it to a folder.
+1. Download the release zip from [Releases](../../releases) and extract it to a folder.
 2. Double-click **`launch.cmd`** — it locates your Steam install of Space Engineers 2, checks the game build against `built-for.txt`, and launches the game with the plugin loaded.
 
 ### Option 3: Steam Launch Options
@@ -53,13 +54,13 @@ None — all controls live in the Terminal Control Panel (`K`) and optionally in
 
 Requires **.NET 9 SDK** and a retail Steam installation of **Space Engineers 2**.
 
-- **Windows**: `dotnet build SE2WheelControls.csproj -c Release` (automatically locates Steam and writes git-ignored `Game2Dir.local.props`), or package a release zip with `.\package.ps1 -Version 0.1.0`.
-- **Linux**: Create `Game2Dir.local.props` (or set `SE2_GAME_DIR` to your `SpaceEngineers2/Game2` directory), then run `./run-game.sh --no-launch` to build or `./package.sh 0.1.0` to package a release zip.
+- **Windows**: `dotnet build SE2WheelControls.csproj -c Release` (automatically locates Steam and writes git-ignored `Game2Dir.local.props`), or package a release zip with `.\package.ps1 -Version 0.2.0`.
+- **Linux**: Create `Game2Dir.local.props` (or set `SE2_GAME_DIR` to your `SpaceEngineers2/Game2` directory), then run `./run-game.sh --no-launch` to build or `./package.sh 0.2.0` to package a release zip.
 
 ## Known Limitations
 
 - Single-player / host only (wheel physics run on the in-process server).
-- Settings are runtime-only and are not persisted in world save files (except **Strength**, which syncs with Space Engineers 2's built-in `SuspensionStiffness`).
+- Settings are stored locally in per-world JSON files alongside the plugin data folder (not embedded inside blueprints or world saves).
 - Built and tested against Space Engineers 2 **`4.1.1.97`**.
 
 ## Before You Run It

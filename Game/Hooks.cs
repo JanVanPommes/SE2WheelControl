@@ -22,12 +22,12 @@ internal static class Hooks
     /// <summary>Engine thread, 1 Hz (called by the plugin's pump).</summary>
     public static void Tick()
     {
-        // Simulation runs on the in-process server tick; UI runs on the Avalonia UI thread.
+        WheelController.TickPersistence(Sessions.Server != null);
     }
 
     public static void Shutdown()
     {
         ControlPanelInjector.Shutdown();
-        WheelController.ClearBuildVisionWatch();
+        WheelController.Shutdown();
     }
 }

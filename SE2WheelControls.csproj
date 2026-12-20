@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <TargetFramework>net9.0</TargetFramework>
+    <Version>0.2.0</Version>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
@@ -19,6 +20,8 @@
   <Import Project="Game2Dir.local.props" Condition="'$(Game2Dir)' == '' and Exists('Game2Dir.local.props')" />
 
   <PropertyGroup>
+    <Game2Dir Condition="'$(Game2Dir)' == '' and '$(SE2Bin)' != ''">$(SE2Bin)</Game2Dir>
+    <Game2Dir Condition="'$(Game2Dir)' == '' and '$(Game2)' != ''">$(Game2)</Game2Dir>
     <Game2Dir Condition="'$(Game2Dir)' != '' and !Exists('$(Game2Dir)/SpaceEngineers2.exe') and Exists('$(Game2Dir)/Game2/SpaceEngineers2.exe')">$(Game2Dir)/Game2</Game2Dir>
   </PropertyGroup>
 

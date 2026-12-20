@@ -66,6 +66,28 @@ internal sealed class WheelConfig
     /// <summary>Cooldown ticks before next constraint rebuild while dragging Height Offset.</summary>
     public int HeightRebuildCooldown;
 
+    /// <summary>True until we have checked the active world's saved wheel settings for this wheel.</summary>
+    public bool PersistenceLookupPending = true;
+
+    /// <summary>True once the user has explicitly modified this wheel during the current session.</summary>
+    public bool UserModified;
+
+    public void ApplySaved(SavedWheelSettings saved, float currentStiffnessPercent)
+    {
+        SteeringEnabled = saved.SteeringEnabled;
+        InvertSteering = saved.InvertSteering;
+        SteeringZeroPending = !SteeringEnabled;
+        PowerPercent = Math.Clamp(saved.PowerPercent, 0f, 100f);
+        HeightOffsetMeters = Math.Clamp(saved.HeightOffsetMeters, -MaxHeightOffsetMeters, MaxHeightOffsetMeters);
+        HeightDirty = MathF.Abs(HeightOffsetMeters - AppliedHeightOffsetMeters) > 0.002f;
+        StrengthPercent = Math.Clamp(saved.StrengthPercent, 0f, 100f);
+        StrengthDirty = MathF.Abs(StrengthPercent - currentStiffnessPercent) > 0.25f;
+        MaxSteerAngleDeg = Math.Clamp(saved.MaxSteerAngleDeg, 0f, 60f);
+        MaxSteerDirty = true;
+        PropulsionOverridePercent = Math.Clamp(saved.PropulsionOverridePercent, -100f, 100f);
+        PersistenceLookupPending = false;
+    }
+
     public void ResetToDefaults()
     {
         SteeringEnabled = DefaultSteeringEnabled;
@@ -77,6 +99,8 @@ internal sealed class WheelConfig
         MaxSteerAngleDeg = DefaultMaxSteerAngleDeg;
         MaxSteerDirty = true;
         PropulsionOverridePercent = 0f;
+        PersistenceLookupPending = false;
+        UserModified = true;
     }
 }
 

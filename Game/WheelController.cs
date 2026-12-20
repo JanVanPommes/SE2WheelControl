@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using Keen.Game2.Simulation.GameSystems.GridId;
+using Keen.Game2.Simulation.RuntimeSystems.Saves;
 using Keen.Game2.Simulation.WorldObjects.CubeBlocks.MechanicalBlocks.Wheels;
 using Keen.Game2.Simulation.WorldObjects.CubeGrids;
 using Keen.Game2.Simulation.WorldObjects.Movement;
@@ -30,7 +32,8 @@ internal readonly record struct ServerWheelCommand(
 /// <summary>
 /// Server-side controller for SE1-style wheel settings.
 /// Owns per-wheel runtime configs, executes UI commands on the server DCS thread,
-/// rebuilds Havok constraints for Height Offset, and publishes immutable UI snapshots.
+/// rebuilds Havok constraints for Height Offset, persists settings per world &amp; grid,
+/// and publishes immutable UI snapshots.
 /// </summary>
 internal static class WheelController
 {
@@ -40,12 +43,15 @@ internal static class WheelController
     private static readonly HashSet<WheelCornerModuleComponent> TrackedSet = new(ReferenceEqualityComparer.Instance);
 
     private static readonly ConcurrentQueue<ServerWheelCommand> CommandQueue = new();
+    private static readonly ConcurrentQueue<(WeakReference<WheelCornerModuleComponent> Wheel, int Retries)> PendingRestores = new();
+    private static readonly WheelPersistenceStore Persistence = new();
 
     private static readonly object WatchLock = new();
     private static EntityId[] _watchedEntityIds = Array.Empty<EntityId>();
     private static EntityId? _bvWatchedId;
     private static readonly ConcurrentDictionary<EntityId, WheelInspectorSnapshot> SingleSnapshots = new();
     private static WeakReference<Session>? _lastServerSession;
+    private static bool _initialWorldScanDone;
     private static volatile bool _snapshotDirty;
     private static volatile WheelInspectorSnapshot? _latestSnapshot;
     private static long _snapshotVersion;
@@ -112,6 +118,25 @@ internal static class WheelController
         CommandQueue.Enqueue(command);
     }
 
+    /// <summary>Called at 1 Hz from the engine thread to flush debounced persistence writes or unload on menu return.</summary>
+    public static void TickPersistence(bool hasServerSession)
+    {
+        if (!hasServerSession)
+        {
+            if (Persistence.HasActiveWorld)
+                Persistence.UnloadWorld();
+            return;
+        }
+
+        Persistence.FlushIfDue();
+    }
+
+    public static void Shutdown()
+    {
+        ClearBuildVisionWatch();
+        Persistence.UnloadWorld();
+    }
+
     public static void Declare(Feature f)
     {
         Type wt = typeof(WheelCornerModuleComponent);
@@ -167,6 +192,7 @@ internal static class WheelController
         f.Postfix(wt, "CollectInput", typeof(WheelController), nameof(CollectInputPostfix));
         f.Postfix(wt, "ApplySteeringToPhysics", typeof(WheelController), nameof(ApplySteeringPostfix));
         f.Postfix(wt, "UpdatePropulsionController", typeof(WheelController), nameof(UpdatePropulsionControllerPostfix));
+        f.Postfix(wt, "CreateConstraint", typeof(WheelController), nameof(CreateConstraintPostfix));
         // Hook the in-process server tick directly instead of Scene.Tick(bool) so we never run at startup/menu
         // and never collide with other plugins or SE2PluginLoader patching Scene.Tick.
         f.Prefix("Keen.Game2.InProcessServerWorldTickComponent", "TickServerInternal", typeof(WheelController), nameof(ServerTickPrefix));
@@ -292,6 +318,13 @@ internal static class WheelController
         PropulsionAccessor.Write(__instance.Data, newTargetSpin, newTorque);
     }
 
+    private static void CreateConstraintPostfix(WheelCornerModuleComponent __instance)
+    {
+        // Enqueue every newly initialized/streamed wheel; the server tick filters to the server scene
+        // and restores saved settings once GridIdData and the active world store are ready.
+        PendingRestores.Enqueue((new WeakReference<WheelCornerModuleComponent>(__instance), 15));
+    }
+
     private static void ServerTickPrefix()
     {
         Session? server = Sessions.Server;
@@ -301,13 +334,34 @@ internal static class WheelController
         if (Interlocked.Exchange(ref _loggedServerTick, 1) == 0)
             Log.Write("In-process server tick hook active.");
 
-        if (_lastServerSession == null || !_lastServerSession.TryGetTarget(out var prevServer) || !ReferenceEquals(prevServer, server))
+        bool isNewSession = _lastServerSession == null ||
+                            !_lastServerSession.TryGetTarget(out var prevServer) ||
+                            !ReferenceEquals(prevServer, server);
+        if (isNewSession)
         {
+            Persistence.FlushNow();
             _lastServerSession = new WeakReference<Session>(server);
             SingleSnapshots.Clear();
+            _initialWorldScanDone = false;
+            SyncActiveWorld(server, isNewSession: true);
         }
 
         _tickCounter++;
+
+        // Periodically verify world identity (handles Save-As / first save changing PersistentID mid-session).
+        if (!isNewSession && (!Persistence.HasActiveWorld || _tickCounter % 30 == 0))
+            SyncActiveWorld(server, isNewSession: false);
+
+        // Once the active world file is loaded, scan all already-loaded wheels once to restore saved configs.
+        if (!_initialWorldScanDone && Persistence.HasActiveWorld)
+        {
+            _initialWorldScanDone = true;
+            ScanWorldForSavedWheels(server);
+        }
+
+        // Restore any wheels newly added/streamed in via CreateConstraintPostfix.
+        if (!PendingRestores.IsEmpty && Persistence.HasActiveWorld)
+            DrainPendingRestores(server);
 
         // 1. Apply any pending commands from the client UI / BuildVision thread.
         bool processedAnyCommand = DrainCommands(server);
@@ -397,6 +451,8 @@ internal static class WheelController
 
                 WheelConfig cfg = GetOrCreateConfig(wheel);
                 TrackWheel(wheel);
+                cfg.UserModified = true;
+                cfg.PersistenceLookupPending = false;
 
                 switch (cmd.Kind)
                 {
@@ -438,6 +494,7 @@ internal static class WheelController
                         break;
                 }
 
+                PersistWheelConfig(wheel, cfg, remove: cmd.Kind == WheelCommandKind.ResetDefaults);
                 StoreSingleSnapshot(id, cfg);
             }
         }
@@ -474,6 +531,10 @@ internal static class WheelController
             WheelCornerModuleComponent wheel = snapshot[i];
             if (!Configs.TryGetValue(wheel, out WheelConfig? cfg))
                 continue;
+
+            // Deferred saved-settings lookup if GridIdData or WorldKey wasn't ready when the config was first created.
+            if (cfg.PersistenceLookupPending && !cfg.UserModified && Persistence.HasActiveWorld)
+                TryApplySavedToConfig(wheel, cfg);
 
             // Sync Strength with SE2's stock SuspensionStiffness.
             if (cfg.StrengthDirty)
@@ -514,9 +575,18 @@ internal static class WheelController
                     {
                         cfg.AppliedHeightOffsetMeters = cfg.HeightOffsetMeters;
                         cfg.HeightRebuildCooldown = 3;
+                        cfg.HeightDirty = false;
+                    }
+                    else
+                    {
+                        // Retry shortly if the wheel's physics constraint wasn't ready yet right after load.
+                        cfg.HeightRebuildCooldown = 2;
                     }
                 }
-                cfg.HeightDirty = false;
+                else
+                {
+                    cfg.HeightDirty = false;
+                }
             }
 
             // Drive continuous Propulsion Override (even when not seated or not holding W/S).
@@ -765,11 +835,203 @@ internal static class WheelController
                 PropulsionOverridePercent = 0f
             };
 
+            TryApplySavedToConfig(wheel, cfg);
+
             Configs.AddOrUpdate(wheel, cfg);
             if (TrackedSet.Add(wheel))
                 TrackedWheels.Add(new WeakReference<WheelCornerModuleComponent>(wheel));
             return cfg;
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-world & per-grid persistence helpers (server thread)
+    // -------------------------------------------------------------------------
+
+    private static void SyncActiveWorld(Session server, bool isNewSession)
+    {
+        GameSaveInfoSessionComponent? saveInfo = FindSaveInfo(server);
+        if (saveInfo == null)
+            return;
+
+        string? worldKey = WheelPersistenceStore.BuildWorldKey(saveInfo.PersistentID, saveInfo.SaveName);
+        if (string.IsNullOrEmpty(worldKey))
+            return;
+
+        if (isNewSession)
+        {
+            Persistence.LoadWorld(worldKey, saveInfo.SaveName);
+            return;
+        }
+
+        if (!Persistence.HasActiveWorld)
+        {
+            Persistence.LoadWorld(worldKey, saveInfo.SaveName);
+            ReRecordModifiedWheels();
+            return;
+        }
+
+        if (!string.Equals(Persistence.ActiveWorldKey, worldKey, StringComparison.Ordinal))
+        {
+            // PersistentID changed inside the same live session (e.g., Save As or first save of a new world).
+            Persistence.MigrateActiveWorld(worldKey, saveInfo.SaveName);
+        }
+    }
+
+    private static void ScanWorldForSavedWheels(Session server)
+    {
+        int restored = 0;
+        try
+        {
+            foreach (Entity entity in server.GetEntitiesOfType<WheelCornerModuleComponent>())
+            {
+                WheelCornerModuleComponent? wheel = FindWheelComponent(entity);
+                if (wheel == null || wheel.CubeBlock?.Grid == null)
+                    continue;
+
+                if (TryGetWheelPersistenceKey(wheel, out int gridId, out string blockKey, out _) &&
+                    Persistence.TryGet(gridId, blockKey, out _))
+                {
+                    WheelConfig cfg = GetOrCreateConfig(wheel);
+                    if (cfg.PersistenceLookupPending && !cfg.UserModified)
+                        TryApplySavedToConfig(wheel, cfg);
+                    TrackWheel(wheel);
+                    restored++;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"World wheel scan error: {ex.Message}");
+        }
+
+        if (restored > 0)
+            Log.Write($"Restored saved settings for {restored} wheel(s) on world load.");
+    }
+
+    private static void DrainPendingRestores(Session server)
+    {
+        List<(WeakReference<WheelCornerModuleComponent> Wheel, int Retries)>? retryLater = null;
+        int count = PendingRestores.Count;
+
+        for (int i = 0; i < count && PendingRestores.TryDequeue(out var entry); i++)
+        {
+            if (!entry.Wheel.TryGetTarget(out WheelCornerModuleComponent? wheel))
+                continue;
+
+            if (wheel.Entity?.Scene == null || !ReferenceEquals(wheel.Entity.Scene, server.Scene))
+                continue;
+
+            if (wheel.CubeBlock?.Grid == null)
+            {
+                if (entry.Retries > 0)
+                    (retryLater ??= new()).Add((entry.Wheel, entry.Retries - 1));
+                continue;
+            }
+
+            if (!TryGetWheelPersistenceKey(wheel, out int gridId, out string blockKey, out _))
+            {
+                if (entry.Retries > 0)
+                    (retryLater ??= new()).Add((entry.Wheel, entry.Retries - 1));
+                continue;
+            }
+
+            if (Persistence.TryGet(gridId, blockKey, out _))
+            {
+                WheelConfig cfg = GetOrCreateConfig(wheel);
+                if (cfg.PersistenceLookupPending && !cfg.UserModified)
+                    TryApplySavedToConfig(wheel, cfg);
+                TrackWheel(wheel);
+            }
+        }
+
+        if (retryLater != null)
+        {
+            for (int i = 0; i < retryLater.Count; i++)
+                PendingRestores.Enqueue(retryLater[i]);
+        }
+    }
+
+    private static void TryApplySavedToConfig(WheelCornerModuleComponent wheel, WheelConfig cfg)
+    {
+        if (!Persistence.HasActiveWorld)
+            return;
+
+        if (!TryGetWheelPersistenceKey(wheel, out int gridId, out string blockKey, out _))
+            return;
+
+        if (Persistence.TryGet(gridId, blockKey, out SavedWheelSettings? saved) && saved != null)
+        {
+            float currentStiffnessPct = Math.Clamp(wheel.SuspensionStiffness * 100f, 0f, 100f);
+            cfg.ApplySaved(saved, currentStiffnessPct);
+        }
+        else
+        {
+            cfg.PersistenceLookupPending = false;
+        }
+    }
+
+    private static void PersistWheelConfig(WheelCornerModuleComponent wheel, WheelConfig cfg, bool remove)
+    {
+        if (!Persistence.HasActiveWorld)
+            return;
+
+        if (!TryGetWheelPersistenceKey(wheel, out int gridId, out string blockKey, out string gridName))
+            return;
+
+        if (remove)
+            Persistence.Remove(gridId, blockKey);
+        else
+            Persistence.Set(gridId, gridName, blockKey, SavedWheelSettings.FromConfig(cfg));
+    }
+
+    private static void ReRecordModifiedWheels()
+    {
+        lock (TrackedLock)
+        {
+            for (int i = 0; i < TrackedWheels.Count; i++)
+            {
+                if (!TrackedWheels[i].TryGetTarget(out WheelCornerModuleComponent? wheel))
+                    continue;
+                if (Configs.TryGetValue(wheel, out WheelConfig? cfg) && cfg.UserModified)
+                    PersistWheelConfig(wheel, cfg, remove: false);
+            }
+        }
+    }
+
+    private static bool TryGetWheelPersistenceKey(
+        WheelCornerModuleComponent wheel,
+        out int gridId,
+        out string blockKey,
+        out string gridName)
+    {
+        gridId = -1;
+        blockKey = string.Empty;
+        gridName = string.Empty;
+
+        var block = wheel.CubeBlock;
+        var grid = block?.Grid;
+        if (block == null || grid == null)
+            return false;
+
+        gridId = GridHelper.GetGridId(grid.Data);
+        if (gridId < 0)
+            return false;
+
+        Vector3I min = block.AABB.Min;
+        blockKey = WheelPersistenceStore.MakeBlockKey(min.X, min.Y, min.Z);
+        gridName = grid.DisplayName.ToString() ?? string.Empty;
+        return true;
+    }
+
+    private static GameSaveInfoSessionComponent? FindSaveInfo(Session server)
+    {
+        foreach (object comp in server.SessionComponents.Components)
+        {
+            if (comp is GameSaveInfoSessionComponent info)
+                return info;
+        }
+        return null;
     }
 
     private static void TrackWheel(WheelCornerModuleComponent wheel)
