@@ -12,7 +12,7 @@ internal sealed class WheelConfig
     /// <summary>Reverses this wheel's steering direction (defaults ON for rear wheels, OFF for front wheels).</summary>
     public bool InvertSteering;
 
-    /// <summary>Propulsion torque multiplier in percent [0..100].</summary>
+    /// <summary>Propulsion power in percent [0..100].</summary>
     public float PowerPercent = 100f;
 
     /// <summary>
@@ -54,6 +54,9 @@ internal sealed class WheelConfig
     /// <summary>True when steering was explicitly turned off and needs a one-time zeroing.</summary>
     public bool SteeringZeroPending;
 
+    /// <summary>True when Power changed and needs TangentialAccelerationRate synced.</summary>
+    public bool PowerDirty = true;
+
     /// <summary>True when MaxSteerAngle changed and needs immediate re-application.</summary>
     public bool MaxSteerDirty;
 
@@ -78,6 +81,7 @@ internal sealed class WheelConfig
         InvertSteering = saved.InvertSteering;
         SteeringZeroPending = !SteeringEnabled;
         PowerPercent = Math.Clamp(saved.PowerPercent, 0f, 100f);
+        PowerDirty = true;
         HeightOffsetMeters = Math.Clamp(saved.HeightOffsetMeters, -MaxHeightOffsetMeters, MaxHeightOffsetMeters);
         HeightDirty = MathF.Abs(HeightOffsetMeters - AppliedHeightOffsetMeters) > 0.002f;
         StrengthPercent = Math.Clamp(saved.StrengthPercent, 0f, 100f);
@@ -94,6 +98,7 @@ internal sealed class WheelConfig
         InvertSteering = DefaultInvertSteering;
         SteeringZeroPending = !SteeringEnabled;
         PowerPercent = 100f;
+        PowerDirty = true;
         HeightOffsetMeters = 0f;
         HeightDirty = MathF.Abs(AppliedHeightOffsetMeters) > 0.001f;
         MaxSteerAngleDeg = DefaultMaxSteerAngleDeg;

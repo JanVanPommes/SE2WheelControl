@@ -235,16 +235,25 @@ internal static class WheelController
             {
                 Quaternion wheelRelOrient = Quaternion.Conjugate(refOrient) * wheel.Data.GetRelativeTransform().Orientation;
                 float steerRaw = Vector3.Up.Dot(wheelRelOrient.GetUp()) * Vector3.Left.Dot(movementLocal);
+                if (MathF.Abs(steerRaw) < 0.01f)
+                    steerRaw = 0f;
                 float steerSign = cfg.InvertSteering ? -1f : 1f;
                 SetSteeringControl(wheel, Math.Clamp(steerRaw * steerSign, -1f, 1f));
             }
 
-            // 2. Propulsion Override takes precedence over cockpit W/S input (unless parked).
-            if (MathF.Abs(cfg.PropulsionOverridePercent) > 0.05f && !wheel.IsParked)
+            // 2. Propulsion Override takes precedence over cockpit W/S input (unless parked or 0% power).
+            if (cfg.PowerPercent > 0.1f && MathF.Abs(cfg.PropulsionOverridePercent) > 0.05f && !wheel.IsParked)
             {
                 float throttle = ComputeOverrideThrottle(wheel, refOrient, cfg.PropulsionOverridePercent / 100f);
                 SetThrottleControl(wheel, throttle);
                 SetBrakingControl(wheel, 0f);
+            }
+            // 3. Zero ThrottleControl when Power = 0% (excludes coasting axles from ComputeSlowestPeerThrottleSpin)
+            //    OR when |movementLocal.Z| < 0.01 (fixes vanilla SE2's floating-point bug on 90°-rotated grids where
+            //    pure A/D input leaves ~1e-7 noise on Z and MathF.Sign(throttle) engages full forward/reverse motor!).
+            else if (cfg.PowerPercent <= 0.1f || MathF.Abs(movementLocal.Z) < 0.01f)
+            {
+                SetThrottleControl(wheel, 0f);
             }
         }
     }
@@ -262,18 +271,10 @@ internal static class WheelController
 
     private static void UpdatePropulsionControllerPostfix(WheelCornerModuleComponent __instance)
     {
-        if (Interlocked.Exchange(ref _loggedPropulsion, 1) == 0)
-            Log.Write("UpdatePropulsionController hook active.");
-
         if (PropulsionAccessor == null)
             return;
 
         if (!Configs.TryGetValue(__instance, out WheelConfig? cfg))
-            return;
-
-        bool customPower = cfg.PowerPercent < 99.9f;
-        bool hasOverride = MathF.Abs(cfg.PropulsionOverridePercent) > 0.05f;
-        if (!customPower && !hasOverride)
             return;
 
         if (!PropulsionAccessor.TryRead(__instance.Data, out float targetSpin, out float torque))
@@ -286,17 +287,22 @@ internal static class WheelController
             return;
         }
 
-        float newTorque = torque * powerFactor;
+        // Power controls TangentialAccelerationRate (up to 2.0x MaxAccelerationRate, ~20 m/s^2 vs vanilla's 1 m/s^2)
+        // so vanilla SE2's mass-scaled, hill-compensated torque and stuck-ramp stay Havok-stable without
+        // slamming 675 kN*m emergency torque into the bidirectional velocity motor every tick.
+        float maxTorque = __instance.Definition.MaxTorque;
+        float speedLimit = __instance.Definition.PropulsionController?.PropulsionSpeedLimit ?? (MathF.PI * 40f);
+        float newTorque = Math.Clamp(torque, 0f, maxTorque * powerFactor);
         float newTargetSpin = targetSpin;
 
+        bool hasOverride = MathF.Abs(cfg.PropulsionOverridePercent) > 0.05f;
         if (hasOverride)
         {
-            float ovMag = Math.Clamp(MathF.Abs(cfg.PropulsionOverridePercent) / 100f, 0.01f, 1f);
-            float speedLimit = __instance.Definition.PropulsionController?.PropulsionSpeedLimit ?? (MathF.PI * 40f);
-            float desiredMaxSpin = speedLimit * ovMag;
             float dirSign = MathF.Sign(newTargetSpin);
             if (dirSign != 0f)
             {
+                float ovMag = Math.Clamp(MathF.Abs(cfg.PropulsionOverridePercent) / 100f, 0.01f, 1f);
+                float desiredMaxSpin = speedLimit * ovMag;
                 if (MathF.Abs(newTargetSpin) > desiredMaxSpin)
                     newTargetSpin = dirSign * desiredMaxSpin;
 
@@ -310,9 +316,15 @@ internal static class WheelController
                     // Gentle taper near the override cruise speed so speed holds smoothly.
                     float ratio = desiredMaxSpin > 0.01f ? Math.Clamp(currentSpinInDir / desiredMaxSpin, 0f, 1f) : 1f;
                     float taper = ratio > 0.85f ? Math.Clamp((1f - ratio) / 0.15f, 0f, 1f) : 1f;
-                    newTorque *= MathF.Max(0.25f, ovMag) * taper;
+                    newTorque *= taper;
                 }
             }
+        }
+
+        if (Interlocked.Exchange(ref _loggedPropulsion, 1) == 0)
+        {
+            float maxAccel = __instance.Definition.PropulsionController?.MaxAccelerationRate ?? 0f;
+            Log.Write($"UpdatePropulsionController active: MaxTorque={maxTorque:F0}, Torque={newTorque:F0}, AccelRate={__instance.TangentialAccelerationRate:F1}/{maxAccel:F1}, TargetSpin={newTargetSpin:F1}, SpeedLimit={speedLimit:F1}");
         }
 
         PropulsionAccessor.Write(__instance.Data, newTargetSpin, newTorque);
@@ -320,6 +332,13 @@ internal static class WheelController
 
     private static void CreateConstraintPostfix(WheelCornerModuleComponent __instance)
     {
+        if (Configs.TryGetValue(__instance, out WheelConfig? existing) &&
+            MathF.Abs(existing.HeightOffsetMeters) > 0.002f)
+        {
+            existing.AppliedHeightOffsetMeters = 0f;
+            existing.HeightDirty = true;
+        }
+
         // Enqueue every newly initialized/streamed wheel; the server tick filters to the server scene
         // and restores saved settings once GridIdData and the active world store are ready.
         PendingRestores.Enqueue((new WeakReference<WheelCornerModuleComponent>(__instance), 15));
@@ -366,7 +385,7 @@ internal static class WheelController
         // 1. Apply any pending commands from the client UI / BuildVision thread.
         bool processedAnyCommand = DrainCommands(server);
 
-        // 2. Service tracked wheels (constraint rebuilds, propulsion override drive, stiffness sync).
+        // 2. Service tracked wheels (constraint rebuilds, power/stiffness sync, propulsion override).
         UpdateTrackedWheels(server);
 
         // 3. Publish fresh inspector & BuildVision snapshots if dirty or periodically (10 Hz while watching).
@@ -468,6 +487,7 @@ internal static class WheelController
 
                     case WheelCommandKind.SetPower:
                         cfg.PowerPercent = Math.Clamp(cmd.FloatValue, 0f, 100f);
+                        cfg.PowerDirty = true;
                         break;
 
                     case WheelCommandKind.SetHeightOffset:
@@ -536,6 +556,21 @@ internal static class WheelController
             if (cfg.PersistenceLookupPending && !cfg.UserModified && Persistence.HasActiveWorld)
                 TryApplySavedToConfig(wheel, cfg);
 
+            // Sync Power with SE2's TangentialAccelerationRate (100% = 2.0x MaxAccelerationRate, ~20 m/s^2 vs vanilla's 1 m/s^2).
+            // When Power = 0%, keep a moderate TangentialAccelerationRate so UpdateBraking() still provides normal braking force
+            // while CollectInputPostfix + UpdatePropulsionControllerPostfix keep the propulsion motor completely disengaged.
+            if (cfg.PowerDirty)
+            {
+                cfg.PowerDirty = false;
+                float maxAccel = wheel.Definition.PropulsionController?.MaxAccelerationRate ?? 10f;
+                if (maxAccel < 1f)
+                    maxAccel = 10f;
+                float pct = Math.Clamp(cfg.PowerPercent / 100f, 0f, 1f);
+                wheel.TangentialAccelerationRate = pct <= 0.001f
+                    ? maxAccel * 0.5f
+                    : MathF.Max(0.5f, maxAccel * 2.0f * pct);
+            }
+
             // Sync Strength with SE2's stock SuspensionStiffness.
             if (cfg.StrengthDirty)
             {
@@ -590,7 +625,7 @@ internal static class WheelController
             }
 
             // Drive continuous Propulsion Override (even when not seated or not holding W/S).
-            if (MathF.Abs(cfg.PropulsionOverridePercent) > 0.05f)
+            if (MathF.Abs(cfg.PropulsionOverridePercent) > 0.05f && cfg.PowerPercent > 0.1f)
             {
                 if (!wheel.IsParked && SetThrottleControl != null && SetBrakingControl != null)
                 {

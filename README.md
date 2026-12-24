@@ -8,7 +8,7 @@ When you select one or more Wheel Suspension blocks (single wheel, multi-select,
 
 - **Steering (`ON` / `OFF`)** — Toggle steering per wheel. Front wheels default to `ON` and rear wheels default to `OFF` (matching vanilla SE2). Turning Steering `OFF` immediately centers the wheel.
 - **Invert Steering (`ON` / `OFF`)** — Reverse steering direction per wheel. Front wheels default to `OFF` and rear wheels default to `ON`, so enabling Steering on rear wheels immediately gives classic 4-wheel counter-steering (turn `Invert Steering` `OFF` on rear wheels for crab steering).
-- **Power (`0% – 100%`)** — Scales propulsion motor torque (`0%` disengages the motor so the wheel rolls freely with zero power draw).
+- **Power (`0% – 100%`)** — Controls wheel acceleration power (`TangentialAccelerationRate` up to `2.0× MaxAccelerationRate`, i.e., up to `20×` stronger than vanilla's `1 m/s²` default) while preserving SE2's mass-scaled hill-climb torque and smooth traction control. Setting `0%` fully disengages the wheel's throttle & motor so unpowered axles roll freely without dragging down powered axles (while keeping brakes active).
 - **Height Offset (`meters`)** — Live suspension ride-height offset using Space Engineers 1's sign convention: **negative values push the wheel downward (raising the vehicle chassis)**, **positive values retract the wheel upward (lowering the chassis)**. Range adapts automatically to each wheel size's suspension travel.
 - **Strength (`0% – 100%`)** — Suspension spring strength, kept in sync with Space Engineers 2's `SuspensionStiffness`.
 - **Max Steer Angle (`0° – 60°`)** — Per-wheel maximum steering angle, overriding the stock 20° definition limit and adjusting steering speed accordingly.
@@ -54,8 +54,8 @@ None — all controls live in the Terminal Control Panel (`K`) and optionally in
 
 Requires **.NET 9 SDK** and a retail Steam installation of **Space Engineers 2**.
 
-- **Windows**: `dotnet build SE2WheelControls.csproj -c Release` (automatically locates Steam and writes git-ignored `Game2Dir.local.props`), or package a release zip with `.\package.ps1 -Version 0.2.0`.
-- **Linux**: Create `Game2Dir.local.props` (or set `SE2_GAME_DIR` to your `SpaceEngineers2/Game2` directory), then run `./run-game.sh --no-launch` to build or `./package.sh 0.2.0` to package a release zip.
+- **Windows**: `dotnet build SE2WheelControls.csproj -c Release` (automatically locates Steam and writes git-ignored `Game2Dir.local.props`), or package a release zip with `.\package.ps1 -Version 0.3.0`.
+- **Linux**: Create `Game2Dir.local.props` (or set `SE2_GAME_DIR` to your `SpaceEngineers2/Game2` directory), then run `./run-game.sh --no-launch` to build or `./package.sh 0.3.0` to package a release zip.
 
 ## Known Limitations
 

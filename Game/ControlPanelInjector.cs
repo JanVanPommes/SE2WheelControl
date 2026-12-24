@@ -80,9 +80,6 @@ internal static class ControlPanelInjector
             return;
         }
 
-        // Hide the stock SE2 wheel sliders (Damping, Stiffness, Acceleration) so only Show On HUD + our SE1 settings appear.
-        HideStockWheelElements(__instance);
-
         EntityId[] ids = ExtractSelectedEntityIds(__instance);
         if (ids.Length == 0)
         {
@@ -136,6 +133,9 @@ internal static class ControlPanelInjector
         if (panel == null)
             return false;
 
+        // Only hide the stock SE2 wheel sliders (Damping, Stiffness, Acceleration) once our panel is attached.
+        HideStockWheelElements(inspector);
+
         _activePanel = new WeakReference<WheelControlsPanel>(panel);
         panel.IsVisible = true;
 
@@ -183,7 +183,8 @@ internal static class ControlPanelInjector
         if (mainWindow == null)
             return null;
 
-        // Locate the Control inside BlockControlsScreen whose DataContext is this TerminalInspectorViewModel.
+        // Locate the ScrollViewer inside BlockControlsScreen whose descendant ItemsControl binds to inspector.PropertyElements.
+        // Note: Other plugins (e.g. SE2Sorter, SE2MiningScout) may have already wrapped sv.Content in a StackPanel!
         ScrollViewer? targetScroll = null;
         foreach (Visual v in mainWindow.GetVisualDescendants())
         {
@@ -196,7 +197,7 @@ internal static class ControlPanelInjector
                         if (InjectedPanels.TryGetValue(sv, out var existing))
                             return existing;
 
-                        if (sv.Content is ItemsControl ic && ReferenceEquals(ic.ItemsSource, inspector.PropertyElements))
+                        if (ContainsInspectorItemsControl(sv, inspector))
                         {
                             targetScroll = sv;
                             break;
@@ -208,21 +209,29 @@ internal static class ControlPanelInjector
             }
         }
 
-        if (targetScroll == null || targetScroll.Content is not ItemsControl itemsControl)
+        if (targetScroll == null || targetScroll.Content is not Control existingContent)
             return null;
 
         var panel = new WheelControlsPanel(OnPanelCommand);
 
-        // Detach the stock ItemsControl from the ScrollViewer and wrap both in a vertical StackPanel.
-        targetScroll.Content = null;
-        var wrapper = new StackPanel
+        // If another plugin already wrapped the ScrollViewer content in a StackPanel, append cleanly into it;
+        // otherwise wrap the existing content + our panel in a vertical StackPanel.
+        if (existingContent is StackPanel existingStack && existingStack.Orientation == Orientation.Vertical)
         {
-            Orientation = Orientation.Vertical,
-            HorizontalAlignment = HorizontalAlignment.Stretch
-        };
-        wrapper.Children.Add(itemsControl);
-        wrapper.Children.Add(panel);
-        targetScroll.Content = wrapper;
+            existingStack.Children.Add(panel);
+        }
+        else
+        {
+            targetScroll.Content = null;
+            var wrapper = new StackPanel
+            {
+                Orientation = Orientation.Vertical,
+                HorizontalAlignment = HorizontalAlignment.Stretch
+            };
+            wrapper.Children.Add(existingContent);
+            wrapper.Children.Add(panel);
+            targetScroll.Content = wrapper;
+        }
 
         InjectedPanels.AddOrUpdate(targetScroll, panel);
 
@@ -233,6 +242,29 @@ internal static class ControlPanelInjector
         }
 
         return panel;
+    }
+
+    private static bool ContainsInspectorItemsControl(ScrollViewer sv, TerminalInspectorViewModel inspector)
+    {
+        if (sv.Content is ItemsControl directIc && ReferenceEquals(directIc.ItemsSource, inspector.PropertyElements))
+            return true;
+
+        if (sv.Content is Panel contentPanel)
+        {
+            foreach (Control child in contentPanel.Children)
+            {
+                if (child is ItemsControl ic && ReferenceEquals(ic.ItemsSource, inspector.PropertyElements))
+                    return true;
+            }
+        }
+
+        foreach (Visual desc in sv.GetVisualDescendants())
+        {
+            if (desc is ItemsControl ic && ReferenceEquals(ic.ItemsSource, inspector.PropertyElements))
+                return true;
+        }
+
+        return false;
     }
 
     private static void OnPanelCommand(WheelCommandKind kind, float floatValue, bool boolValue)
